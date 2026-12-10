@@ -33,10 +33,21 @@
     <string name="gear_sharpen">Sharpening (FSR RCAS)</string>
     <string name="gear_upscale">Upscale to screen resolution (FSR): sharper edges, a bit more GPU load</string>
     <string name="gear_upscaler">Upscale to screen resolution</string>
-    <string name="gear_upscaler_fsr">FSR 1: sharper edges, a bit more GPU load</string>
+    <string name="gear_upscaler_gsr">GSR: 1-pass, faster on GPU (as in v0.5.5)</string>
+    <string name="gear_upscaler_fsr">FSR 1: sharper edges, heavier on GPU (2 passes with sharpening)</string>
     <string name="gear_upscaler_sgsr2">SGSR 2 (experimental): temporal, replaces the game\'s anti-aliasing</string>
     <string name="gear_upscaler_sgsr2_low" formatted="false">SGSR 2 with 3D at 75% (experimental): faster</string>
-    <string name="gear_upscaler_note">SGSR 2 builds the picture from several frames. In menus and videos FSR 1 is used.</string>
+    <string name="gear_upscaler_note">Off is fastest. GSR runs in one pass (with sharpening included). FSR 1 is sharper but uses more GPU time. SGSR 2 builds the picture from several frames (menus and videos use FSR 1).</string>
+    <!-- [gpu-floor] issue #63: opt-in GPU clock floor on Adreno (off by default) -->
+    <string name="gear_gpu_floor">GPU clock floor (Adreno, experimental)</string>
+    <string name="gear_gpu_floor_note">Keeps the Adreno GPU from dropping clocks when frames run late. Off by default: can raise heat, battery use, or trigger CPU throttling on some phones.</string>
+    <!-- [upscaler prompt] issue #63: one-time choice dialog on first launch after update -->
+    <string name="upscaler_prompt_title">Choose upscaler</string>
+    <string name="upscaler_prompt_msg">Fast 1-pass GSR is back alongside sharper (heavier) FSR 1, and the Adreno GPU clock floor is now off by default. Pick which upscaler to use (you can change this anytime in ⚙ → Settings):</string>
+    <string name="upscaler_prompt_restart_note">Changing the upscaler requires restarting the game.</string>
+    <string name="upscaler_prompt_ok">OK</string>
+    <string name="upscaler_prompt_apply_restart">Apply &amp; Restart</string>
+    <string name="upscaler_prompt_next_launch">On next launch</string>
     <string name="gear_off">Off</string>
     <string name="gear_low">Low</string>
     <string name="gear_medium">Medium</string>

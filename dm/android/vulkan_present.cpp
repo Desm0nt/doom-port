@@ -314,15 +314,16 @@ bool record(VkCommandBuffer cmd,unsigned f,VkImage source,VkFormat format,uint32
     return true;
 }
 }
-// [DOOM] DM_GFX_UPSCALE=fsr (default off; gear "Upscale to screen resolution (FSR)", next launch; docs/SWITCHES.md, BUGS_AND_FIXES 2.19,
-// 2.73): the swapchain takes the window's own size (e.g. 2400x1080) instead of the game's output size (1600x720), and a fragment pass
-// upscales the game's frame into it with AMD FSR 1 EASU (shaders/fsr_easu.frag, MIT, docs/THIRD_PARTY.md) instead of the 1:1 blit +
-// the compositor's bilinear. With DM_GFX_SHARPEN, EASU renders into an image of the window size and a second pass RCAS-sharpens it into
-// the swapchain (shaders/fsr_rcas.frag), the order FSR 1 is made for. The Snapdragon GSR pass of 2.19 is gone (issue #44: worse than
-// FSR); DM_GFX_UPSCALE=gsr from an old dm/env means fsr now.
+// [DOOM] DM_GFX_UPSCALE=gsr|fsr (default off; gear "Upscale to screen resolution", next launch; docs/SWITCHES.md, BUGS_AND_FIXES 2.19,
+// 2.73, issue #63): the swapchain takes the window's own size (e.g. 2400x1080) instead of the game's output size (1600x720), and
+// upscales the game's frame into it instead of the 1:1 blit + the compositor's bilinear:
+//   gsr  Snapdragon GSR-style 1-pass fragment filter (shaders/gsr.frag, BSD-3-Clause, docs/THIRD_PARTY.md); with DM_GFX_SHARPEN the
+//        same pass also RCAS-sharpens (no intermediate image, faster on mid-range GPUs);
+//   fsr  AMD FSR 1 EASU (shaders/fsr_easu.frag, MIT, docs/THIRD_PARTY.md); with DM_GFX_SHARPEN, EASU renders into a window-size image
+//        and a second pass RCAS-sharpens it into the swapchain (shaders/fsr_rcas.frag) — sharper, heavier on GPU.
 // The crop (wide-live crop169, the engine's crop), the letterbox bars (render pass clear), the vertical mirror of
 // DM_GFX_PRESENT_FLIP_FOLD and DM_PRESENT_STRETCH are all in the pass's coordinate mapping (push constants). Two timestamps per present;
-// every ~3 s "NVN present upscale fsr WxH -> WxH gpu_us=..". Only 8-bit / 10-bit UNORM frames; any other format, a frame that is not
+// every ~3 s "NVN present upscale gsr|fsr WxH -> WxH gpu_us=..". Only 8-bit / 10-bit UNORM frames; any other format, a frame that is not
 // enlarged, or a setup failure falls back to the old blit (linear filter, since the buffer is the window size). Off: nothing here runs.
 namespace upscale {
 const uint32_t vert_code[]={
@@ -334,18 +335,27 @@ const uint32_t frag_code[]={
 const uint32_t rcas_frag_code[]={
 #include "shaders/fsr_rcas.frag.spv.inc"
 };
-int on=-1;
-VkSampler sampler{};VkDescriptorSetLayout set_layout{};VkPipelineLayout layout{};VkDescriptorPool pool{};VkDescriptorSet sets[4]{};VkImageView source_views[2]{};   // sets 0/1: EASU per flight, 2/3: RCAS
+const uint32_t gsr_frag_code[]={
+#include "shaders/gsr.frag.spv.inc"
+};
+enum { MODE_OFF = 0, MODE_FSR = 1, MODE_GSR = 2 };
+int on=-1;const float edge_sharpness=2.0f;   // SGSR EdgeSharpness (gsr.frag)
+bool is_gsr(){return on==MODE_GSR;}
+VkSampler sampler{};VkDescriptorSetLayout set_layout{};VkPipelineLayout layout{};VkDescriptorPool pool{};VkDescriptorSet sets[4]{};VkImageView source_views[2]{};   // sets 0/1: EASU/GSR per flight, 2/3: RCAS
 VkFormat target_format=VK_FORMAT_UNDEFINED;VkRenderPass passes[2]{};VkPipeline pipeline{};   // passes[0] load DONT_CARE, [1] load CLEAR (letterbox bars); compatible
-// [2.73] with DM_GFX_SHARPEN: EASU into `mid` (window size, the swapchain's format; mid_passes end in SHADER_READ_ONLY_OPTIMAL), then RCAS
+// [2.73] FSR with DM_GFX_SHARPEN: EASU into `mid` (window size, the swapchain's format; mid_passes end in SHADER_READ_ONLY_OPTIMAL), then RCAS
 VkRenderPass mid_passes[2]{};VkPipeline rcas_pipeline{};VkImage mid{};VkDeviceMemory mid_memory{};VkImageView mid_view{};VkFramebuffer mid_fb{};
 std::vector<VkImageView> views;std::vector<VkFramebuffer> framebuffers;VkExtent2D fb_extent{};
 VkQueryPool queries{};bool stamped[2]{};double tick_ns=0;double sum_ns=0,max_ns=0;unsigned timed=0;int64_t window_t0=0;int last_sw=0,last_sh=0,last_dw=0,last_dh=0;
 int64_t mono_ns(){timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);return int64_t(ts.tv_sec)*1000000000+ts.tv_nsec;}
 bool enabled(){
-    if(on<0){const char *e=getenv("DM_GFX_UPSCALE");on=e && (!strcmp(e,"fsr") || !strcmp(e,"1") || !strcmp(e,"gsr"));   // gsr: an old dm/env, now fsr
-        if(on)__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN present upscale fsr on (DM_GFX_UPSCALE=%s): swapchain at the window size, FSR 1 EASU pass%s",e,rcas::enabled()?" + RCAS pass at the window size (DM_GFX_SHARPEN)":"");
-        else if(e && *e && strcmp(e,"0") && strcmp(e,"off"))__android_log_print(ANDROID_LOG_WARN,"dm-vulkan","NVN present upscale: DM_GFX_UPSCALE=%s is not known (fsr | 0): off",e);}
+    if(on<0){const char *e=getenv("DM_GFX_UPSCALE");
+        if(e && !strcmp(e,"gsr"))on=MODE_GSR;
+        else if(e && (!strcmp(e,"fsr") || !strcmp(e,"1")))on=MODE_FSR;
+        else on=MODE_OFF;
+        if(on==MODE_GSR)__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN present upscale gsr on (DM_GFX_UPSCALE=%s): swapchain at the window size, Snapdragon GSR 1-pass%s",e,rcas::enabled()?" with RCAS in the same pass (DM_GFX_SHARPEN)":"");
+        else if(on==MODE_FSR)__android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN present upscale fsr on (DM_GFX_UPSCALE=%s): swapchain at the window size, FSR 1 EASU pass%s",e,rcas::enabled()?" + RCAS pass at the window size (DM_GFX_SHARPEN)":"");
+        else if(e && *e && strcmp(e,"0") && strcmp(e,"off"))__android_log_print(ANDROID_LOG_WARN,"dm-vulkan","NVN present upscale: DM_GFX_UPSCALE=%s is not known (gsr | fsr | 0): off",e);}
     return on>0;
 }
 void fail(const char *what,int r){if(on>0)__android_log_print(ANDROID_LOG_WARN,"dm-vulkan","NVN present upscale off: %s failed (VkResult %d); the plain blit from now on",what,r);on=0;}
@@ -377,8 +387,9 @@ bool make_pipeline(VkFormat format){
     if(pipeline && format==target_format)return true;
     if(pipeline)vkDestroyPipeline(device,pipeline,nullptr);pipeline={};for(auto &p:passes){if(p)vkDestroyRenderPass(device,p,nullptr);p={};}target_format=VK_FORMAT_UNDEFINED;VkResult r;
     if(rcas_pipeline)vkDestroyPipeline(device,rcas_pipeline,nullptr);rcas_pipeline={};for(auto &p:mid_passes){if(p)vkDestroyRenderPass(device,p,nullptr);p={};}
-    // [2.73] the EASU target of the RCAS variant: same format, ends sampled; the next frame's EASU waits for this frame's RCAS reads
-    for(int k=0;k<2 && rcas::enabled();k++){
+    const bool gsr=is_gsr(),want_rcas_pass=!gsr && rcas::enabled();
+    // [2.73] FSR + RCAS: the EASU target of the RCAS variant: same format, ends sampled; the next frame's EASU waits for this frame's RCAS reads
+    for(int k=0;k<2 && want_rcas_pass;k++){
         VkAttachmentDescription a{};a.format=format;a.samples=VK_SAMPLE_COUNT_1_BIT;a.loadOp=k?VK_ATTACHMENT_LOAD_OP_CLEAR:VK_ATTACHMENT_LOAD_OP_DONT_CARE;a.storeOp=VK_ATTACHMENT_STORE_OP_STORE;
         a.stencilLoadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE;a.stencilStoreOp=VK_ATTACHMENT_STORE_OP_DONT_CARE;a.initialLayout=VK_IMAGE_LAYOUT_UNDEFINED;a.finalLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         VkAttachmentReference ref{0,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};VkSubpassDescription sp{};sp.pipelineBindPoint=VK_PIPELINE_BIND_POINT_GRAPHICS;sp.colorAttachmentCount=1;sp.pColorAttachments=&ref;
@@ -399,7 +410,7 @@ bool make_pipeline(VkFormat format){
     }
     VkShaderModule m[2]{};VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     mi.codeSize=sizeof vert_code;mi.pCode=vert_code;if((r=vkCreateShaderModule(device,&mi,nullptr,&m[0]))){fail("vertex shader",r);return false;}
-    mi.codeSize=sizeof frag_code;mi.pCode=frag_code;if((r=vkCreateShaderModule(device,&mi,nullptr,&m[1]))){vkDestroyShaderModule(device,m[0],nullptr);fail("EASU shader",r);return false;}
+    mi.codeSize=gsr?sizeof gsr_frag_code:sizeof frag_code;mi.pCode=gsr?gsr_frag_code:frag_code;if((r=vkCreateShaderModule(device,&mi,nullptr,&m[1]))){vkDestroyShaderModule(device,m[0],nullptr);fail(gsr?"GSR shader":"EASU shader",r);return false;}
     VkPipelineShaderStageCreateInfo st[2]{};for(int k=0;k<2;k++){st[k].sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;st[k].stage=k?VK_SHADER_STAGE_FRAGMENT_BIT:VK_SHADER_STAGE_VERTEX_BIT;st[k].module=m[k];st[k].pName="main";}
     VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};ia.topology=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -412,8 +423,8 @@ bool make_pipeline(VkFormat format){
     VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};gp.stageCount=2;gp.pStages=st;gp.pVertexInputState=&vi;gp.pInputAssemblyState=&ia;gp.pViewportState=&vp;gp.pRasterizationState=&rs;
     gp.pMultisampleState=&ms;gp.pColorBlendState=&cb;gp.pDynamicState=&ds;gp.layout=layout;gp.renderPass=passes[0];gp.subpass=0;
     {DrvcLock compile;r=vkCreateGraphicsPipelines(device,VK_NULL_HANDLE,1,&gp,nullptr,&pipeline);}vkDestroyShaderModule(device,m[1],nullptr);
-    if(r){vkDestroyShaderModule(device,m[0],nullptr);pipeline={};fail("EASU pipeline",r);return false;}
-    if(rcas::enabled()){   // [2.73] the RCAS pass: same vertex shader and layout, into the swapchain (render pass compatible with passes[0])
+    if(r){vkDestroyShaderModule(device,m[0],nullptr);pipeline={};fail(gsr?"GSR pipeline":"EASU pipeline",r);return false;}
+    if(want_rcas_pass){   // [2.73] the RCAS pass (FSR only; GSR sharpens in-pass): same vertex shader and layout, into the swapchain
         mi.codeSize=sizeof rcas_frag_code;mi.pCode=rcas_frag_code;if((r=vkCreateShaderModule(device,&mi,nullptr,&m[1]))){vkDestroyShaderModule(device,m[0],nullptr);fail("RCAS shader",r);return false;}
         st[1].module=m[1];{DrvcLock compile;r=vkCreateGraphicsPipelines(device,VK_NULL_HANDLE,1,&gp,nullptr,&rcas_pipeline);}vkDestroyShaderModule(device,m[1],nullptr);
         if(r){rcas_pipeline={};__android_log_print(ANDROID_LOG_WARN,"dm-vulkan","NVN present upscale: RCAS pipeline failed (VkResult %d), EASU only",int(r));}
@@ -444,7 +455,7 @@ bool targets(const std::vector<VkImage> &imgs,VkFormat format,VkExtent2D ext){
         if(ok)for(int k=2;k<4;k++){VkDescriptorImageInfo ii{sampler,mid_view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};wr.dstSet=sets[k];wr.dstBinding=0;wr.descriptorCount=1;wr.descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;wr.pImageInfo=&ii;vkUpdateDescriptorSets(device,1,&wr,0,nullptr);}
         if(!ok){drop_mid();__android_log_print(ANDROID_LOG_WARN,"dm-vulkan","NVN present upscale: no RCAS target for format %d, EASU only",int(format));}
     }
-    __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN present upscale fsr targets: %zu swapchain images %ux%u format %d rcas=%s",imgs.size(),ext.width,ext.height,int(format),mid_fb?"window-size pass":"off");
+    __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN present upscale %s targets: %zu swapchain images %ux%u format %d rcas=%s",is_gsr()?"gsr":"fsr",imgs.size(),ext.width,ext.height,int(format),mid_fb?"window-size pass":(is_gsr() && rcas::enabled()?"in-pass":"off"));
     return true;
 }
 // Once the flight's fence has signalled: its two timestamps; every ~3 s the average / max GPU time of the pass.
@@ -454,7 +465,7 @@ void collect(unsigned f){
     const double ns=double(t[1]-t[0])*tick_ns;sum_ns+=ns;max_ns=std::max(max_ns,ns);++timed;
     const int64_t now=mono_ns();if(!window_t0)window_t0=now;
     if(now-window_t0<3000000000ll)return;
-    __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN present upscale fsr %dx%d -> %dx%d gpu_us=%.0f max_us=%.0f presents=%u rcas=%s",last_sw,last_sh,last_dw,last_dh,sum_ns/timed/1e3,max_ns/1e3,timed,mid_fb?"on":"off");
+    __android_log_print(ANDROID_LOG_INFO,"dm-vulkan","NVN present upscale %s %dx%d -> %dx%d gpu_us=%.0f max_us=%.0f presents=%u rcas=%s",is_gsr()?"gsr":"fsr",last_sw,last_sh,last_dw,last_dh,sum_ns/timed/1e3,max_ns/1e3,timed,(mid_fb || (is_gsr() && rcas::enabled()))?"on":"off");
     sum_ns=max_ns=0;timed=0;window_t0=now;
 }
 // Records the pass into swapchain image `index`: render pass (clear only with letterbox bars), the source sampled in
@@ -476,9 +487,9 @@ bool record(VkCommandBuffer cmd,unsigned f,uint32_t index,VkImage source,VkForma
     vkCmdBeginRenderPass(cmd,&rb,VK_SUBPASS_CONTENTS_INLINE);
     vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline);vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,layout,0,1,&sets[f],0,nullptr);
     VkViewport v{float(dx),float(dy),float(dw),float(dh),0,1};VkRect2D sc{{dx,dy},{uint32_t(dw),uint32_t(dh)}};vkCmdSetViewport(cmd,0,1,&v);vkCmdSetScissor(cmd,0,1,&sc);
-    // source position p = gl_FragCoord * scale + offset (pixels); mirrored: stored row = height - upright row (fsr_easu.frag)
+    // source position p = gl_FragCoord * scale + offset (pixels); mirrored: stored row = height - upright row (gsr.frag / fsr_easu.frag)
     const double sx=double(w)/dw,sy=double(h)/dh;
-    struct{float sx,sy,ox,oy,tx,ty,rcas,pad;}pc{float(sx),float(mirror?-sy:sy),float(x-dx*sx),float(mirror?double(height)-y+dy*sy:y-dy*sy),1.f/float(width),1.f/float(height),rcas::enabled()?rcas::sharpness:0.f,0.f};
+    struct{float sx,sy,ox,oy,tx,ty,rcas,pad;}pc{float(sx),float(mirror?-sy:sy),float(x-dx*sx),float(mirror?double(height)-y+dy*sy:y-dy*sy),1.f/float(width),1.f/float(height),rcas::enabled()?rcas::sharpness:0.f,is_gsr()?edge_sharpness:0.f};
     vkCmdPushConstants(cmd,layout,VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof pc,&pc);vkCmdDraw(cmd,3,1,0,0);vkCmdEndRenderPass(cmd);
     if(two){   // RCAS over the whole window-size image (the bars are black in it already) into the swapchain image
         rb.renderPass=passes[0];rb.framebuffer=framebuffers[index];rb.clearValueCount=0;rb.pClearValues=nullptr;vkCmdBeginRenderPass(cmd,&rb,VK_SUBPASS_CONTENTS_INLINE);

@@ -24,9 +24,10 @@
 // The same kernel paths serve Qualcomm's driver when it lacks the hint (no driver package is required: plain Turnip, any Turnip build, or
 // the system driver). No root, no sysfs writes, no system setting is changed and nothing outlives the process (the descriptor is ours).
 //
-// DM_GPU_FLOOR=auto (default): the floor only while frames run late against the pacing target (gpu_floor_auto.h: 3 late frames in a row or
-// 6 of the last 60 turn it on; 10 s without a late frame, with GPU headroom when the GPU time is known, turn it off; a release that has to
-// be taken back within 5 s doubles the next wait, up to 120 s). =1: on whenever frames come. =0: off, nothing is opened.
+// DM_GPU_FLOOR=0 (default: off — issue #63: hammering GF_PWR_MAX 100 % of the time on host-DCVS Adreno can trigger CPU/power throttling
+// on phones with tight power budgets or power-saving mode; opt-in via Settings -> GPU clock floor). =auto: the floor only while frames run
+// late against the pacing target (gpu_floor_auto.h: 3 late frames in a row or 6 of the last 60 turn it on; 10 s without a late burst, with
+// GPU headroom when the GPU time is known, turn it off; a release taken back within 5 s doubles the next wait, up to 120 s). =1: always on.
 // Other switches: DM_GPU_FLOOR_PATH=auto|hint|kgsl (force a lever for A/B; kgsl also on Qualcomm's driver with the hint),
 // DM_GPU_FLOOR_PCT=100 (hint / GMU: % of the highest clock; host-DCVS kernels take only the highest), DM_GPU_FLOOR_BEAT_MS=8,
 // DM_GPU_FLOOR_TARGET_MS (default: the pacer's period, dm_present_period; 16.67 when it has none), DM_GPU_FLOOR_LATE_PCT=10,
@@ -68,7 +69,7 @@ static gf_auto_t g_auto;
 static void cfg_read(void) {
     if (g_mode >= 0) return;
     const char *m = getenv("DM_GPU_FLOOR");
-    g_mode = !m || !*m || !strcmp(m, "auto") ? M_AUTO : atoi(m) ? M_ON : M_OFF;
+    g_mode = !m || !*m ? M_OFF : !strcmp(m, "auto") ? M_AUTO : atoi(m) ? M_ON : M_OFF;
     const char *p = getenv("DM_GPU_FLOOR_PATH");
     g_force = p && !strcmp(p, "hint") ? F_HINT : p && !strcmp(p, "kgsl") ? F_KGSL : F_AUTO;
     g_pct = (int)env_num("DM_GPU_FLOOR_PCT", 100); if (g_pct < 2) g_pct = 2; if (g_pct > 100) g_pct = 100;

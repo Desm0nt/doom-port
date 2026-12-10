@@ -49,7 +49,7 @@ android {
         // [DOOM] the DOOM release version (doom/VERSION, e.g. 0.4.14) instead of d2r-mobile's 2.0.1: versionCode = 100000 + major x 10000 +
         // minor x 100 + patch (0.4.14 -> 100414), above d2r's 20001 that every DOOM APK up to v0.4.13 carried, so they upgrade in place
         def doomVer = project.findProperty('dmGame') == 'doom' ? file('../doom/VERSION').text.trim() : null
-        def doomNum = doomVer ? doomVer.tokenize('.').collect { it as int } : null
+        def doomNum = doomVer ? doomVer.replaceFirst(/-.*/, '').tokenize('.').collect { it as int } : null
         versionCode doomNum ? 100000 + doomNum[0] * 10000 + doomNum[1] * 100 + doomNum[2] : 20001
         versionName((doomVer ?: '2.0.1') + (project.findProperty('dmDiag') == '1' ? '-diag' : ''))
         // [DOOM] 2.41: the game-files version this APK needs (doom/game_files.json "version", the same file setup stamps from); UpdateNotice asks

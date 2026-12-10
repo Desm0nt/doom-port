@@ -41,7 +41,7 @@
 #ifdef DM_GAME_DOOM
 enum { GS_AIM, GS_SENS, GS_AA, GS_N };
 enum {
-    GOT_AIM_TOGGLE = 0x488cb78, GOT_GLOBAL_SCALE = 0x4895828, GOT_REQ_EXPLAIN = 0x48d9a40,
+    GOT_AIM_TOGGLE = 0x488cb78, GOT_GLOBAL_SCALE = 0x4895828, GOT_REQ_EXPLAIN = 0x48d9a40, GOT_AA_SETTING = 0x48d9f38,
     FN_SET_AIM_TOGGLE = 0x10e7d30, FN_SET_GLOBAL_SCALE = 0x10ecc90, FN_CVAR_SET_BOOL = 0x120650,
     PROF_SEEN_EXPLAIN = 0x38, PROF_AIM_ASSIST = 0x4698,
 };
@@ -62,7 +62,7 @@ static int ptr_ok(uint64_t p) { return p > 0x10000 && p < (1ull << 48) && !(p & 
 static int find_main(void) {
     if (g_base) return 1;
     for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) { g_size = g_mod[i].size; g_base = g_mod[i].base; }
-    return g_base != NULL && g_size > GOT_REQ_EXPLAIN + 8;
+    return g_base != NULL && g_size > GOT_AA_SETTING + 8;
 }
 static uint8_t *cvar_at(uint32_t got, const char *name) {
     if (!find_main()) return NULL;
@@ -108,11 +108,25 @@ static uint8_t *prof_ok(void) {   // the profile, with the two bytes used here h
     uint8_t *p = doom_profile();
     return p && p[PROF_AIM_ASSIST] <= 1 && p[PROF_SEEN_EXPLAIN] <= 1 ? p : NULL;
 }
+// [issue #63] Game Options "Aim Assist" (g_setting_aim_assist, GOT 0x48d9f38; 0=off, 1=on, 2..4=mode): checked BEFORE the Controller
+// Settings profile byte (+0x4698, useAimAssist) by idPlayerAimAssist::Update (main+0x2a5de0). When g_setting_aim_assist is 0, Aim Assist
+// stays completely off even if Controller / gear Aim Assist is 1. Treat Aim Assist as on only when both are on, and enabling Aim Assist
+// from the gear (or toggling it on in the Controller menu) also sets g_setting_aim_assist to 1 if it was 0.
+static uint8_t *aa_setting_cv(void) { return cvar_at(GOT_AA_SETTING, "g_setting_aim_assist"); }
+static int aa_setting_val(void) { uint8_t *cv = aa_setting_cv(); return cv ? (cvar_value(cv, 1) != 0 ? 1 : 0) : -1; }
+static void aa_setting_enable_if_off(const char *who) {
+    uint8_t *cv = aa_setting_cv();
+    if (!cv || cvar_value(cv, 1) != 0 || !fns_ok()) return;
+    ((void (*)(void *, int, int))(uintptr_t)(g_base + FN_CVAR_SET_BOOL))(cv, 1, 1);
+    LOG("[gyro] %s: Game Options Aim Assist (g_setting_aim_assist) was 0 -> set to 1", who);
+}
 // Current values (main thread): -1 = unknown
 static int read_val(int k) {
     if (k == GS_AIM) { uint8_t *cv = cvar_at(GOT_AIM_TOGGLE, "joy_sixAxisAimToggle"); return cv ? cvar_value(cv, 1) != 0 : -1; }
     if (k == GS_SENS) { uint8_t *cv = cvar_at(GOT_GLOBAL_SCALE, "joy_sixAxisGlobalScale"); return cv ? slider_of(cvar_value(cv, 0)) : -1; }
-    uint8_t *p = prof_ok(); return p ? p[PROF_AIM_ASSIST] : -1;
+    uint8_t *p = prof_ok(); if (!p) return -1;
+    int gs = aa_setting_val();
+    return p[PROF_AIM_ASSIST] && gs != 0 ? 1 : 0;
 }
 static int write_val(int k, int v, const char *who) {   // main thread, through the game's setters; 1 = written
     if (!fns_ok()) return 0;
@@ -126,6 +140,7 @@ static int write_val(int k, int v, const char *who) {   // main thread, through 
     } else {
         uint8_t *p = prof_ok(); if (!p) return 0;
         *(volatile uint8_t *)(p + PROF_AIM_ASSIST) = v ? 1 : 0;   // = SetField's strb (main+0xfe91a4)
+        if (v) aa_setting_enable_if_off(who);                     // [issue #63] also clear a Game Options g_setting_aim_assist=0 block
     }
     int now = read_val(k);
     if (k == GS_SENS) { uint8_t *cv = cvar_at(GOT_GLOBAL_SCALE, "joy_sixAxisGlobalScale");
@@ -182,6 +197,9 @@ static void settings_loaded(int last[GS_N]) {
     }
     LOG("[gyro] profile save gate: profile_requireSaveExplanation %d, seenSaveExplanation %d -> profile saves %s", req, seen,
         req == 0 || seen == 1 ? "allowed" : req < 0 || seen < 0 ? "unknown" : "BLOCKED (the game skips every profile save request)");
+    { int gs = aa_setting_val();
+      if (gs >= 0) LOG("[gyro] profile loaded: Game Options Aim Assist (g_setting_aim_assist) %d%s", gs,
+                       gs == 0 && p && p[PROF_AIM_ASSIST] ? " (OFF: overrides Controller Aim Assist 1; re-enable in Gear or Game Options)" : ""); }
     for (int k = 0; k < GS_N; k++) {
         int v = read_val(k);
         if (g_m[k].dirty && g_m[k].val >= 0 && v >= 0 && v != g_m[k].val) {
@@ -224,6 +242,14 @@ void doom_settings_frame(int player, int loaded) {
     if (loaded) settings_loaded(last);
     gk_watch(loaded);
     if (!atomic_load(&g_ready)) return;
+    // [issue #63] if the player toggled Controller Settings -> Aim Assist off->on in the game menu while Game Options g_setting_aim_assist=0, lift that block too
+    { static int prev_prof_aa = -1;
+      uint8_t *p = prof_ok(); int cur_prof_aa = p ? p[PROF_AIM_ASSIST] : -1;
+      if (!loaded && player && prev_prof_aa == 0 && cur_prof_aa == 1 && aa_setting_val() == 0) {
+          aa_setting_enable_if_off("controller menu");
+          save_at = frames + 90;
+      }
+      if (cur_prof_aa >= 0) prev_prof_aa = cur_prof_aa; }
     for (int k = 0; k < GS_N; k++) {
         int v = atomic_exchange(&g_pending[k], -1);
         if (v >= 0) {

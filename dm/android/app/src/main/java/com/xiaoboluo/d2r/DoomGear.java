@@ -65,10 +65,11 @@ final class DoomGear {
         l.add(GearPages.renderScale(RES_FRACTIONS, RES_LABELS, "DM_DOOM_RES", g.str(R.string.gear_res_drs_note)));
         l.add(light);
         l.add(GearPages.sharpen());
-        l.add(new Upscaler());   // [2.74] off / FSR 1 / SGSR 2 / SGSR 2 with 3D at 75 % (was GearPages.upscale(), the FSR checkbox)
+        l.add(new Upscaler());   // [2.74 / #63] off / GSR / FSR 1 / SGSR 2 / SGSR 2 with 3D at 75 %
         l.add(GearPages.fpsLimit(FPS_LIMITS, GearDisplay.FPS_LIMIT_DEFAULT, FPS_UNEVEN, "DM_DOOM_TICK_MAX"));   // + 40 / 45 (issue #36)   // the game's adaptive tick (hle_args.c) at the same value: game time stays real time
         l.add(aspect);
         if (a.drivers() != null) l.add(GearPages.driver(a.drivers()));
+        l.add(new GpuFloor());   // [gpu-floor] #63: opt-in GPU clock floor on Adreno (off by default, DM_GPU_FLOOR)
         l.add(GearPages.safeMode(a));   // [safe-mode] 2.57: off / auto / on on Mali / PowerVR only (no row elsewhere); DM_SAFE_MODE
         l.add(GearPages.gameLanguage(LANG_CODES, LANG_LABELS, true));
         l.add(aim);   // issue #31: the game's aim assist, our aim assist strength, the game's motion aiming / gyro sensitivity
@@ -140,39 +141,81 @@ final class DoomGear {
         }
         public void env(GearSettings g) throws ErrnoException { if (g.gamePrefs().getBoolean("light", false)) Os.setenv("DM_DOOM_LIGHT", "1", true); else Os.unsetenv("DM_DOOM_LIGHT"); }
     }
-    // ---- [2.74] upscale to the screen resolution: one choice (they exclude each other), applied at the next launch. Pref "upscaler":
+    // ---- [2.74 / #63] upscale to the screen resolution: one choice (they exclude each other), applied at the next launch. Pref "upscaler":
     //   0 off                          nothing set: the presenter shows the game's output as before
-    //   1 FSR 1                        DM_GFX_UPSCALE=fsr (vulkan_present.cpp: swapchain at the window size + the FSR 1 EASU pass)
+    //   4 GSR (1-pass, faster)         DM_GFX_UPSCALE=gsr (vulkan_present.cpp: swapchain at the window size + 1-pass GSR + in-pass RCAS)
+    //   1 FSR 1 (2-pass, sharper)      DM_GFX_UPSCALE=fsr (vulkan_present.cpp: swapchain at the window size + FSR 1 EASU + optional RCAS pass)
     //   2 SGSR 2 (experimental)        + DM_GFX_TU=sgsr2, DM_GFX_TU_INPUT=full (xbg_tu.h: the temporal upscaler replaces the game's TAA and FSR 1
     //                                  in 3D frames; DM_GFX_UPSCALE=fsr stays set: it sizes the swapchain and FSR 1 shows menus / videos)
     //   3 SGSR 2 with 3D at 75 %       the same with DM_GFX_TU_INPUT=reduced (hle_args.c: 3D render fraction at most 75 %, i.e. DM_DOOM_RES;
     //                                  a lower "3D resolution" above is kept; with dynamic resolution on, the game's DRS decides)
-    // The old checkbox pref "upscale" (true = FSR 1) is taken over once and kept in step, so an older build still finds its value.
-    static final int UPSCALER_FSR = 1, UPSCALER_SGSR2 = 2, UPSCALER_SGSR2_LOW = 3;
+    // Pref values 0..3 stay unchanged for existing installs; GSR takes value 4 and sits between Off and FSR 1 in the radio list.
+    // The old checkbox pref "upscale" (true = spatial upscale) is taken over once and kept in step, so an older build still finds its value.
+    static final int UPSCALER_OFF = 0, UPSCALER_FSR = 1, UPSCALER_SGSR2 = 2, UPSCALER_SGSR2_LOW = 3, UPSCALER_GSR = 4;
+    static final int[] UPSCALER_ORDER = {UPSCALER_OFF, UPSCALER_GSR, UPSCALER_FSR, UPSCALER_SGSR2, UPSCALER_SGSR2_LOW};
     static int upscalerPref(SharedPreferences p) {
-        if (!p.contains("upscaler")) {   // migrate the FSR checkbox once
-            int u = p.getBoolean("upscale", false) ? UPSCALER_FSR : 0;
+        if (!p.contains("upscaler")) {   // migrate the old upscale checkbox once
+            int u = p.getBoolean("upscale", false) ? UPSCALER_FSR : UPSCALER_OFF;
             p.edit().putInt("upscaler", u).apply();
             return u;
         }
-        return Math.min(Math.max(0, p.getInt("upscaler", 0)), UPSCALER_SGSR2_LOW);
+        int v = p.getInt("upscaler", UPSCALER_OFF);
+        for (int ok : UPSCALER_ORDER) if (v == ok) return v;
+        return UPSCALER_OFF;
+    }
+    static int upscalerIndex(int pref) {
+        for (int i = 0; i < UPSCALER_ORDER.length; i++) if (UPSCALER_ORDER[i] == pref) return i;
+        return 0;
+    }
+    static String[] upscalerLabels(android.content.Context c) {
+        return new String[] {
+            c.getString(R.string.gear_off),
+            c.getString(R.string.gear_upscaler_gsr),
+            c.getString(R.string.gear_upscaler_fsr),
+            c.getString(R.string.gear_upscaler_sgsr2),
+            c.getString(R.string.gear_upscaler_sgsr2_low),
+        };
     }
     static final class Upscaler implements GearSettings.Section {
         RadioGroup r;
         public void build(GearSettings g, LinearLayout box) {
             g.heading(box, g.whenKey("gear_upscaler", false));
-            r = g.radios(box, g.keys("gear_off", "gear_upscaler_fsr", "gear_upscaler_sgsr2", "gear_upscaler_sgsr2_low"), upscalerPref(g.gamePrefs()), false);
-            g.text(box, g.s("gear_upscaler_note"));
+            r = g.radios(box, upscalerLabels(g.a), upscalerIndex(upscalerPref(g.gamePrefs())), false);
+            g.text(box, g.str(R.string.gear_upscaler_note));
         }
         public void save(GearSettings g, SharedPreferences.Editor game, SharedPreferences.Editor pad) {
-            int v = GearSettings.picked(r);
-            game.putInt("upscaler", v); game.putBoolean("upscale", v == UPSCALER_FSR);
+            int idx = GearSettings.picked(r);
+            int v = idx >= 0 && idx < UPSCALER_ORDER.length ? UPSCALER_ORDER[idx] : UPSCALER_OFF;
+            game.putInt("upscaler", v); game.putBoolean("upscale", v == UPSCALER_FSR || v == UPSCALER_GSR);
         }
         public void env(GearSettings g) throws ErrnoException {
             int v = upscalerPref(g.gamePrefs());
-            if (v != 0) Os.setenv("DM_GFX_UPSCALE", "fsr", true); else Os.unsetenv("DM_GFX_UPSCALE");
-            if (v >= UPSCALER_SGSR2) { Os.setenv("DM_GFX_TU", "sgsr2", true); Os.setenv("DM_GFX_TU_INPUT", v == UPSCALER_SGSR2_LOW ? "reduced" : "full", true); }
-            else { Os.unsetenv("DM_GFX_TU"); Os.unsetenv("DM_GFX_TU_INPUT"); }
+            if (v == UPSCALER_GSR) Os.setenv("DM_GFX_UPSCALE", "gsr", true);
+            else if (v != UPSCALER_OFF) Os.setenv("DM_GFX_UPSCALE", "fsr", true);
+            else Os.unsetenv("DM_GFX_UPSCALE");
+            if (v == UPSCALER_SGSR2 || v == UPSCALER_SGSR2_LOW) {
+                Os.setenv("DM_GFX_TU", "sgsr2", true);
+                Os.setenv("DM_GFX_TU_INPUT", v == UPSCALER_SGSR2_LOW ? "reduced" : "full", true);
+            } else {
+                Os.unsetenv("DM_GFX_TU"); Os.unsetenv("DM_GFX_TU_INPUT");
+            }
+        }
+    }
+    // ---- [gpu-floor] issue #63: opt-in GPU clock floor on Adreno (gpu_floor.c DM_GPU_FLOOR=auto|0; off by default)
+    static final class GpuFloor implements GearSettings.Section {
+        CheckBox c;
+        private static boolean adreno() { return "adreno".equals(VkDrivers.phoneFamily()); }
+        public void build(GearSettings g, LinearLayout box) {
+            if (!adreno()) return;
+            c = g.check(box, g.when(g.str(R.string.gear_gpu_floor), false), g.gamePrefs().getBoolean("gpu_floor", false));
+            g.text(box, g.str(R.string.gear_gpu_floor_note));
+        }
+        public void save(GearSettings g, SharedPreferences.Editor game, SharedPreferences.Editor pad) {
+            if (c != null) game.putBoolean("gpu_floor", c.isChecked());
+        }
+        public void env(GearSettings g) throws ErrnoException {
+            boolean on = adreno() && g.gamePrefs().getBoolean("gpu_floor", false);
+            Os.setenv("DM_GPU_FLOOR", on ? "auto" : "0", true);
         }
     }
     // ---- [4:3] aspect ratio; BUGS_AND_FIXES 2.12: native answers whether it switched live (needs DM_DOOM_WIDE_LIVE=1); only auto <-> 16:9 on a

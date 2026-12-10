@@ -88,7 +88,7 @@ static _Atomic int g_mp_errno;
 // such a mapping only ever splits, so 1 + the set bits is the chunk's VMA count (exact for our own calls; failed calls count
 // too, which can only overestimate). The coalescer (below, DM_DIRTY_COALESCE) re-maps a fragmented chunk in place from its fd.
 enum { MAX_ZC = 512 };
-typedef struct { uintptr_t lo, end; size_t np; int fd; uint64_t off; _Atomic uint64_t *bnd; _Atomic uint32_t vmas; } zc_chunk_t;
+typedef struct { uintptr_t lo, end; size_t np; int fd; uint64_t off; _Atomic uint64_t *bnd; _Atomic uint32_t vmas; _Atomic uint8_t coalesced; } zc_chunk_t;
 static zc_chunk_t g_zc[MAX_ZC];
 static _Atomic int g_nzc;
 static _Atomic uint64_t g_coal_n;   // chunks re-mapped so far (crash note, stats)
@@ -261,7 +261,11 @@ static int on_fault(void *addr, int is_write, void *uc) {
         if (!unprotect_page(r, p)) return 0;
         atomic_fetch_add(&g_faults, 1); return 1; }
     if (st == PG_BUSY) return busy_wait(r, p);   // 别的线程正在改这页的保护：等它改完重执行（改成了只读就再缺页一次、走上面那一支） | Another thread is changing this page's protection: wait for it to finish and re-execute (if it became read-only, it faults once more and takes the branch above)
-    return atomic_load(&r->gen[p]) != 0;   // 刚被别的线程解掉（本次缺页发生在解之前）：重执行；从未保护过的页不是我们的 | Just unprotected by another thread (this fault happened before the unprotect): re-execute; pages that were never protected are not ours
+    if (atomic_load(&r->gen[p]) != 0) return 1;   // 刚被别的线程解掉（本次缺页发生在解之前）：重执行；从未保护过的页不是我们的 | Just unprotected by another thread (this fault happened before the unprotect): re-execute; pages that were never protected are not ours
+    // [issue #63] coalesce() temporarily maps every PG_NONE page of a zero-copy chunk PROT_READ without bumping gen[p]; if a write
+    // faulted in that window and coalesce() restored PG_NONE before we got here, re-execute (a truly unwritable page hits fault_loop).
+    zc_chunk_t *zc = zc_of((uintptr_t)addr);
+    return zc && atomic_load_explicit(&zc->coalesced, memory_order_acquire) != 0;
 }
 static void prep_write(void *addr, size_t len) {
     uintptr_t a = (uintptr_t)addr, e = a + len;
@@ -582,6 +586,7 @@ static int coalesce(zc_chunk_t *c) {
     }
     int ok = !r || taken == c->np;
     if (ok) {
+        atomic_store_explicit(&c->coalesced, 1, memory_order_release);   // [issue #63] before PROT_READ so on_fault recognizes a PG_NONE page with gen==0
         void *m = mmap((void *)c->lo, c->end - c->lo, r ? PROT_READ : PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, c->fd, (off_t)c->off);
         if (m != (void *)c->lo) {   // a MAP_FIXED that failed may have left a hole: say so loudly, never try again
             g_coal_broken = 1; ok = 0;

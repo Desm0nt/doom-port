@@ -103,6 +103,9 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
     private static WeakReference<DmActivity> current = new WeakReference<>(null);
     private static volatile int bootFailure;
     private AlertDialog inputDialog;
+    private AlertDialog upscalerDialog;
+    private int launchUpscaler = DoomGear.UPSCALER_OFF;
+    private static final int UPSCALER_PROMPT_VER = 1;
 
     private SurfaceView view;
     private FrameLayout gameFrame;
@@ -495,7 +498,7 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
             File ext = getExternalFilesDir(null), internal = new File(getFilesDir(), "dm");
             File runtime = new File(internal, "out/main.patched.bin").canRead() || ext == null ? internal : new File(ext, "dm");
             try { Os.setenv("DM_DERIVED", new File(runtime, "derived.tsv").getAbsolutePath(), true); } catch (ErrnoException e) { showStartError(getString(R.string.dmAndroidStorage)); return; }
-            if (DOOM) { applyPendingImport(); GearSettings.applyEnv(this); }   // [front] a requested save import first
+            if (DOOM) { applyPendingImport(); launchUpscaler = DoomGear.upscalerPref(doomPrefs()); GearSettings.applyEnv(this); }   // [front] a requested save import first
             try {   // [DOOM] the app version for boot.log's first lines (jni_android.c log_header)
                 android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
                 Os.setenv("DM_APP_VERSION", getPackageName() + " " + pi.versionName + " (" + pi.getLongVersionCode() + ")" + (BuildConfig.DEBUG ? " debug" : ""), true);
@@ -577,7 +580,7 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
         if (DOOM) padSurfaceEnv();   // [DOOM] 2.45: dm/env is read by nativeStart, so its pad switches apply from here
         if (touchOverlay != null) touchOverlay.setInputEnabled(true);
         if (DOOM) {   // [front] the driver notice from the start, then the crash guard / fallback / first frames watch (VkDrivers.gameStarted)
-            drivers.gameStarted(view, () -> { if (safe != null) safe.firstFrames(); if (updates != null) updates.start(); });   // [DOOM] 2.41: the update / game-files checks at the first frames
+            drivers.gameStarted(view, () -> { if (safe != null) safe.firstFrames(); maybeShowUpscalerPrompt(); if (updates != null) updates.start(); });   // [DOOM] 2.41 / #63: upscaler prompt + update / game-files checks at the first frames
             if (safe != null) safe.gameStarted(view);   // [safe-mode] 2.57: the native decision, the notice after a graphics crash, the crash guard, live messages
             if (BuildConfig.DM_DIAG) view.postDelayed(diagMirror, 60_000);
         }
@@ -736,6 +739,111 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
         try { if (libraryLoaded) nativeQuit(); } catch (UnsatisfiedLinkError e) { /* an older library: DmRestart ends the process */ }
     }
 
+    // ---- [DOOM] issue #63: one-time modal on first launch after update asking which upscaler to use (GSR returned alongside FSR 1,
+    // GPU clock floor off by default), offering an immediate restart when the chosen upscaler differs from the one this run started with.
+    private void maybeShowUpscalerPrompt() {
+        if (!DOOM || upscalerDialog != null) return;
+        SharedPreferences p = doomPrefs();
+        String forceEnv = UpdateNotice.env("DM_UPSCALER_PROMPT");
+        boolean force = "1".equals(forceEnv);
+        if (!force && p.getInt("upscaler_choice_v", 0) >= UPSCALER_PROMPT_VER) return;
+        if (!force && ("1".equals(UpdateNotice.env("DM_NO_PROMPTS")) || !UpdateNotice.env("DM_TOUCH_REPLAY").isEmpty())) return;
+        if (isFinishing() || isDestroyed()) return;
+        if (!resumed || !started || !hasWindowFocus() || inputDialog != null || folderDialog != null
+                || (front != null && front.isOpen()) || (doomPad != null && doomPad.editing())) {
+            if (view != null) view.postDelayed(this::maybeShowUpscalerPrompt, 1500);
+            return;
+        }
+        if (doomPad != null) doomPad.releaseAll();
+        hold(true);
+        final float dp = getResources().getDisplayMetrics().density;
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int pad = Math.round(20 * dp);
+        box.setPadding(pad, Math.round(12 * dp), pad, Math.round(8 * dp));
+        TextView msg = new TextView(this);
+        msg.setText(R.string.upscaler_prompt_msg);
+        msg.setPadding(0, 0, 0, Math.round(10 * dp));
+        box.addView(msg);
+        RadioGroup rg = new RadioGroup(this);
+        String[] labels = DoomGear.upscalerLabels(this);
+        int curIdx = DoomGear.upscalerIndex(launchUpscaler);
+        for (int i = 0; i < labels.length; i++) {
+            RadioButton rb = new RadioButton(this);
+            rb.setId(i + 1);
+            rb.setText(labels[i]);
+            rg.addView(rb);
+        }
+        rg.check(curIdx + 1);
+        box.addView(rg);
+        TextView restartNote = new TextView(this);
+        restartNote.setText(R.string.upscaler_prompt_restart_note);
+        restartNote.setPadding(0, Math.round(10 * dp), 0, 0);
+        restartNote.setVisibility(View.GONE);
+        box.addView(restartNote);
+        android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+        scroll.addView(box);
+        final boolean[] restarting = {false};
+        AlertDialog dlg = new AlertDialog.Builder(this)
+            .setTitle(R.string.upscaler_prompt_title)
+            .setView(scroll)
+            .setCancelable(false)
+            .setPositiveButton(R.string.upscaler_prompt_ok, null)
+            .setNeutralButton(R.string.upscaler_prompt_next_launch, null)
+            .create();
+        upscalerDialog = dlg;
+        dlg.setOnDismissListener(x -> {
+            if (upscalerDialog == dlg) upscalerDialog = null;
+            if (!restarting[0]) { hold(false); if (resumed) immersiveBars(); }
+        });
+        dlg.setOnShowListener(x -> {
+            android.widget.Button pos = dlg.getButton(AlertDialog.BUTTON_POSITIVE);
+            android.widget.Button neu = dlg.getButton(AlertDialog.BUTTON_NEUTRAL);
+            Runnable syncBtns = () -> {
+                int idx = rg.getCheckedRadioButtonId() - 1;
+                int picked = idx >= 0 && idx < DoomGear.UPSCALER_ORDER.length ? DoomGear.UPSCALER_ORDER[idx] : launchUpscaler;
+                boolean changed = picked != launchUpscaler;
+                restartNote.setVisibility(changed ? View.VISIBLE : View.GONE);
+                pos.setText(changed ? R.string.upscaler_prompt_apply_restart : R.string.upscaler_prompt_ok);
+                neu.setVisibility(changed ? View.VISIBLE : View.GONE);
+            };
+            rg.setOnCheckedChangeListener((g, id) -> syncBtns.run());
+            syncBtns.run();
+            pos.setOnClickListener(v -> {
+                int idx = rg.getCheckedRadioButtonId() - 1;
+                int picked = idx >= 0 && idx < DoomGear.UPSCALER_ORDER.length ? DoomGear.UPSCALER_ORDER[idx] : launchUpscaler;
+                boolean changed = picked != launchUpscaler;
+                SharedPreferences.Editor ed = p.edit()
+                    .putInt("upscaler", picked)
+                    .putBoolean("upscale", picked == DoomGear.UPSCALER_FSR || picked == DoomGear.UPSCALER_GSR)
+                    .putInt("upscaler_choice_v", UPSCALER_PROMPT_VER);
+                if (changed) {
+                    ed.commit();   // commit before restart kills this process
+                    crumb("upscaler prompt: chose " + picked + " (was " + launchUpscaler + "), restarting now");
+                    restarting[0] = true;
+                    dlg.dismiss();
+                    restartRunning("upscaler choice " + picked);
+                } else {
+                    ed.apply();
+                    crumb("upscaler prompt: kept " + picked);
+                    dlg.dismiss();
+                }
+            });
+            neu.setOnClickListener(v -> {
+                int idx = rg.getCheckedRadioButtonId() - 1;
+                int picked = idx >= 0 && idx < DoomGear.UPSCALER_ORDER.length ? DoomGear.UPSCALER_ORDER[idx] : launchUpscaler;
+                p.edit()
+                    .putInt("upscaler", picked)
+                    .putBoolean("upscale", picked == DoomGear.UPSCALER_FSR || picked == DoomGear.UPSCALER_GSR)
+                    .putInt("upscaler_choice_v", UPSCALER_PROMPT_VER)
+                    .apply();
+                crumb("upscaler prompt: chose " + picked + " (was " + launchUpscaler + "), applies on next launch");
+                dlg.dismiss();
+            });
+        });
+        dlg.show();
+    }
+
     // ---- [DOOM] 2.41: "a new version is out" and "re-run setup" notices (UpdateNotice.java, the same file in frontend-common/java). Started once
     // the game shows its first frames (VkDrivers.gameStarted's callback in startHost); the gear has the status line and "Check for new versions
     // at start" (GearPages.updates); "Check for updates" is the pause menu's row (FrontMenu.R_UPDATES).
@@ -791,7 +899,7 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
         @Override public void crumb(String line) { DmActivity.this.crumb(line); }
         @Override public void immersive() { immersiveBars(); }
         @Override public boolean canShowNotice() {
-            return resumed && started && !isFinishing() && hasWindowFocus() && inputDialog == null && folderDialog == null
+            return resumed && started && !isFinishing() && hasWindowFocus() && inputDialog == null && folderDialog == null && upscalerDialog == null
                 && (front == null || !front.isOpen()) && (doomPad == null || !doomPad.editing());
         }
         @Override public boolean holdGame(boolean on) {
@@ -1010,7 +1118,7 @@ public class DmActivity extends Activity implements SurfaceHolder.Callback, Disp
     @Override protected void onStop() { if (started) { nativeFocus(1); if (DOOM && bootFailure == 0) CrashLog.session(this, "bg"); }
         if (DOOM && libraryLoaded) { android.content.Context app = getApplicationContext(); new Thread(() -> CrashLog.mirrorBootLogs(app), "dm-logcopy").start(); }   // [DOOM] boot.log next to crash.txt
         com.xiaoboluo.d2r.widget.HeroWidgetProvider.requestUpdate(this); super.onStop(); }
-    @Override protected void onDestroy() { if (updates != null) updates.dismiss(); if (DOOM && isFinishing()) { crumb("activity finishing"); CrashLog.sessionEnd(this); } if (displays != null) displays.unregisterDisplayListener(this); if (inputs != null) inputs.unregisterInputDeviceListener(this); if (inputDialog != null) inputDialog.dismiss(); if (current.get() == this) current.clear(); super.onDestroy(); }
+    @Override protected void onDestroy() { if (updates != null) updates.dismiss(); if (upscalerDialog != null) upscalerDialog.dismiss(); if (DOOM && isFinishing()) { crumb("activity finishing"); CrashLog.sessionEnd(this); } if (displays != null) displays.unregisterDisplayListener(this); if (inputs != null) inputs.unregisterInputDeviceListener(this); if (inputDialog != null) inputDialog.dismiss(); if (current.get() == this) current.clear(); super.onDestroy(); }
     @Override public void onWindowFocusChanged(boolean f) { super.onWindowFocusChanged(f); if (f) immersiveBars(); else releaseTouches(); }
 
     @Override public void surfaceCreated(SurfaceHolder h) {}
