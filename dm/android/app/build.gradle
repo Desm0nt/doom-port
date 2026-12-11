@@ -58,6 +58,10 @@ android {
         buildConfigField 'int', 'DM_GAME_FILES', "${gameFiles}"
         // [DOOM] -PdmDiag=1: the diagnostics APK (DmActivity: per-pass GPU profile on, boot.log copied to the game folder every minute)
         buildConfigField 'boolean', 'DM_DIAG', project.findProperty('dmDiag') == '1' ? 'true' : 'false'
+        // [DOOM] the pause menu's red "BC textures: native / decoded" test row (issue 45) is in test builds only: -PdmBcRow=1 on every GPU,
+        // -PdmBcRow=xclipse on Xclipse phones; without it the APK has no row and does not read its saved choice
+        buildConfigField 'boolean', 'DM_BC_ROW', project.findProperty('dmBcRow') == '1' ? 'true' : 'false'
+        buildConfigField 'boolean', 'DM_BC_ROW_XCLIPSE', project.findProperty('dmBcRow') == 'xclipse' ? 'true' : 'false'
         // -PdmDiagDriver=<package>: the diagnostics APK forces this bundled driver package (assets/drivers/<package>) on Adreno 6xx+
         buildConfigField 'String', 'DM_DIAG_DRIVER', "\"${project.findProperty('dmDiagDriver') ?: ''}\""
         // -PdmDiagTuDebug=<flags>: the diagnostics APK sets TU_DEBUG to these Turnip debug flags (e.g. sysmem,noubwc)

@@ -11,6 +11,8 @@ import os, re, shutil, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, 'src', 'dm', 'host', 'hle_doom_settings.c')
+if not os.path.exists(SRC):
+    SRC = os.path.join(ROOT, 'dm', 'host', 'hle_doom_settings.c')
 
 STUB = r'''
 #define DM_GAME_DOOM 1
@@ -29,7 +31,7 @@ TEST = r'''
 #include <assert.h>
 #include <sys/mman.h>
 typedef struct { uint8_t b[0x60]; char str[32]; char name[48]; } fake_cvar;
-static fake_cvar cv_aim, cv_gs, cv_req;
+static fake_cvar cv_aim, cv_gs, cv_req, cv_aa;
 static uint8_t profile[0x4800];
 static int save_requests;
 uint8_t *doom_profile(void) { return profile; }
@@ -41,7 +43,7 @@ static void cv_init(fake_cvar *c, uint32_t got, const char *name, const char *va
     *(uint64_t *)(g_mod[0].base + got) = (uint64_t)(uintptr_t)c->b;
 }
 static void cv_set(fake_cvar *c, const char *s) { snprintf(c->str, sizeof c->str, "%s", s); *(int32_t *)(c->b + 0x30) = atoi(s); *(float *)(c->b + 0x34) = (float)atof(s); }
-static fake_cvar *of(void *b) { return b == cv_aim.b ? &cv_aim : b == cv_gs.b ? &cv_gs : &cv_req; }
+static fake_cvar *of(void *b) { return b == cv_aim.b ? &cv_aim : b == cv_gs.b ? &cv_gs : b == cv_aa.b ? &cv_aa : &cv_req; }
 static void fake_set_aim(void *self, int v) { (void)self; cv_set(&cv_aim, v & 1 ? "1" : "0"); }
 static void fake_set_gs(void *self, float v) { (void)self; char s[32]; snprintf(s, sizeof s, "%f", v); cv_set(&cv_gs, s); }
 static void fake_set_bool(void *cv, int v, int force) { (void)force; cv_set(of(cv), v & 1 ? "1" : "0"); }
@@ -61,7 +63,7 @@ int main(int argc, char **argv) {
         for (int n = 0; n <= 100; n++) assert(slider_of(scale_of(n)) == n);
         assert(slider_of(25.799999f) == 43 && slider_of(30.0f) == 50 && slider_of(60.0f) == 100 && slider_of(0.0f) == 0);
         cv_init(&cv_aim, GOT_AIM_TOGGLE, "joy_sixAxisAimToggle", "0"); cv_init(&cv_gs, GOT_GLOBAL_SCALE, "joy_sixAxisGlobalScale", "30");
-        cv_init(&cv_req, GOT_REQ_EXPLAIN, "profile_requireSaveExplanation", "1");
+        cv_init(&cv_req, GOT_REQ_EXPLAIN, "profile_requireSaveExplanation", "1"); cv_init(&cv_aa, GOT_AA_SETTING, "g_setting_aim_assist", "1");
         profile[PROF_AIM_ASSIST] = 1; profile[PROF_SEEN_EXPLAIN] = 0;
         assert(dm_doom_game_setting_get(0) == -1 && dm_doom_game_setting_set(0, 1) == 0);   // before the profile load: not known
         frames(3, 0);
@@ -88,7 +90,7 @@ int main(int argc, char **argv) {
     } else {
         // next launch: the profile has what was saved (aim 1, sens 43) and the OLD Aim Assist 1 (its change was not saved)
         cv_init(&cv_aim, GOT_AIM_TOGGLE, "joy_sixAxisAimToggle", "1"); cv_init(&cv_gs, GOT_GLOBAL_SCALE, "joy_sixAxisGlobalScale", "25.799999");
-        cv_init(&cv_req, GOT_REQ_EXPLAIN, "profile_requireSaveExplanation", "0");
+        cv_init(&cv_req, GOT_REQ_EXPLAIN, "profile_requireSaveExplanation", "0"); cv_init(&cv_aa, GOT_AA_SETTING, "g_setting_aim_assist", "1");
         profile[PROF_AIM_ASSIST] = 1; profile[PROF_SEEN_EXPLAIN] = 0;
         int r0 = save_requests;
         doom_settings_frame(1, 1);
@@ -97,6 +99,16 @@ int main(int argc, char **argv) {
         // an imported profile with other values for the clean keys keeps them
         cv_set(&cv_aim, "0");   // (a load would set it; simulate a second load)
         doom_settings_frame(0, 1); assert(dm_doom_game_setting_get(0) == 0 && !strcmp(cv_aim.str, "0"));
+        // [issue #63] Game Options g_setting_aim_assist == 0 overrides profile useAimAssist == 1 at profile load -> gear sees OFF; enabling in gear lifts both
+        profile[PROF_AIM_ASSIST] = 1; cv_set(&cv_aa, "0");
+        doom_settings_frame(0, 1);
+        assert(dm_doom_game_setting_get(2) == 0);
+        assert(dm_doom_game_setting_set(2, 1) == 1); frames(1, 1);
+        assert(profile[PROF_AIM_ASSIST] == 1 && *(int32_t *)(cv_aa.b + 0x30) == 1 && dm_doom_game_setting_get(2) == 1);
+        // Controller menu off->on while g_setting_aim_assist == 0 also lifts g_setting_aim_assist
+        profile[PROF_AIM_ASSIST] = 0; cv_set(&cv_aa, "0"); frames(1, 1);
+        profile[PROF_AIM_ASSIST] = 1; frames(1, 1);
+        assert(*(int32_t *)(cv_aa.b + 0x30) == 1 && dm_doom_game_setting_get(2) == 1);
         printf("phase B ok\n");
     }
     return 0;
